@@ -309,6 +309,28 @@ categoriesRouter.get('/', asyncHandler(async (req, res) => {
   sendSuccess(res, { data: items });
 }));
 
+// Public categories with listing counts (for home/categories pages).
+categoriesRouter.get('/public', asyncHandler(async (req, res) => {
+  const items = await Categories.aggregate([
+    { $match: { isActive: true } },
+    { $sort: { name: 1 } },
+    {
+      $lookup: {
+        from: 'listings',
+        let: { catId: '$_id' },
+        pipeline: [
+          { $match: { $expr: { $and: [{ $eq: ['$categoryId', '$$catId'] }, { $eq: ['$status', 'approved'] }] } } },
+          { $count: 'count' },
+        ],
+        as: 'listingStats',
+      },
+    },
+    { $addFields: { listingCount: { $ifNull: [{ $arrayElemAt: ['$listingStats.count', 0] }, 0] } } },
+    { $project: { listingStats: 0 } },
+  ]).toArray();
+  sendSuccess(res, { data: items });
+}));
+
 categoriesRouter.get('/:id', asyncHandler(async (req, res) => {
   const item = await Categories.findOne({ _id: toObjectId(req.params.id) });
   if (!item) throw ApiError.notFound('Category not found');
@@ -349,6 +371,8 @@ const updateMeSchema = z.object({
   profileImage: z.string().optional(),
   phone: z.string().optional(),
   address: z.string().optional(),
+  businessName: z.string().optional(),
+  businessDescription: z.string().optional(),
 });
 
 const usersRouter = express.Router();
@@ -400,6 +424,36 @@ usersRouter.get('/me/wishlist', auth, asyncHandler(async (req, res) => {
   sendSuccess(res, { data: items });
 }));
 
+// Public seller/user summary (safe fields only).
+usersRouter.get('/public/:id', asyncHandler(async (req, res) => {
+  const _id = toObjectId(req.params.id);
+  const user = await Users.findOne(
+    { _id },
+    { projection: { name: 1, profileImage: 1, role: 1, sellerStatus: 1, businessName: 1, businessDescription: 1, createdAt: 1 } }
+  );
+  if (!user) throw ApiError.notFound('User not found');
+
+  const reviewStats = await Reviews.aggregate([
+    { $match: { sellerId: _id } },
+    { $group: { _id: '$sellerId', averageRating: { $avg: '$rating' }, reviewCount: { $sum: 1 } } },
+  ]).toArray();
+
+  sendSuccess(res, {
+    data: {
+      id: user._id,
+      name: user.name,
+      profileImage: user.profileImage || '',
+      role: user.role,
+      sellerStatus: user.sellerStatus || 'none',
+      businessName: user.businessName || '',
+      businessDescription: user.businessDescription || '',
+      createdAt: user.createdAt,
+      averageRating: Number((reviewStats[0]?.averageRating || 0).toFixed(1)),
+      reviewCount: reviewStats[0]?.reviewCount || 0,
+    },
+  });
+}));
+
 usersRouter.get('/admin/all', auth, requireRole('admin'), asyncHandler(async (req, res) => {
   const { search, role } = req.query;
   const filter = {};
@@ -438,6 +492,44 @@ usersRouter.patch('/admin/:id/promote', auth, requireRole('admin'), asyncHandler
     { $set: { status: 'approved', reviewedBy: toObjectId(req.user.id), reviewedAt: now } }
   );
   sendSuccess(res, { message: 'User promoted to seller', data: result });
+}));
+
+// Move a seller (registered directly, no application document) between
+// pending / approved / cancelled — keeps any application docs in sync too.
+usersRouter.patch('/admin/:id/seller-status', auth, requireRole('admin'), asyncHandler(async (req, res) => {
+  const { status } = req.body;
+  if (!['pending', 'approved', 'rejected'].includes(status)) {
+    throw ApiError.badRequest('Status must be pending, approved or rejected');
+  }
+  const userId = toObjectId(req.params.id);
+  const user = await Users.findOne({ _id: userId });
+  if (!user) throw ApiError.notFound('User not found');
+
+  const now = new Date();
+  const set = { sellerStatus: status, updatedAt: now };
+  if (status === 'approved') set.role = 'seller';
+
+  const result = await Users.findOneAndUpdate(
+    { _id: userId },
+    { $set: set },
+    { returnDocument: 'after', projection: { passwordHash: 0 } }
+  );
+
+  const appSet =
+    status === 'pending'
+      ? { status, reviewedBy: null, reviewedAt: null, updatedAt: now }
+      : { status, reviewedBy: toObjectId(req.user.id), reviewedAt: now, updatedAt: now };
+  await SellerApplications.updateMany({ userId }, { $set: appSet });
+
+  sendSuccess(res, {
+    message:
+      status === 'approved'
+        ? 'Seller approved'
+        : status === 'rejected'
+          ? 'Seller cancelled'
+          : 'Seller moved back to pending',
+    data: result,
+  });
 }));
 
 /* ======================== SELLER APPLICATIONS MODULE ======================== */
@@ -492,35 +584,113 @@ sellerApplicationsRouter.get('/admin/all', auth, requireRole('admin'), asyncHand
   sendSuccess(res, { data: items });
 }));
 
+// Admin board: three lists (pending / approved / cancelled) merged from
+// sellerApplications AND users who registered directly as sellers
+// (they have sellerStatus but no application document).
+sellerApplicationsRouter.get('/admin/board', auth, requireRole('admin'), asyncHandler(async (req, res) => {
+  const [apps, directUsers] = await Promise.all([
+    SellerApplications.aggregate([
+      { $sort: { createdAt: -1 } },
+      { $lookup: { from: 'users', localField: 'userId', foreignField: '_id', as: 'user' } },
+      { $unwind: { path: '$user', preserveNullAndEmptyArrays: true } },
+      { $project: { 'user.passwordHash': 0 } },
+    ]).toArray(),
+    Users.find(
+      { sellerStatus: { $in: ['pending', 'approved', 'rejected'] } },
+      { projection: { name: 1, email: 1, profileImage: 1, role: 1, sellerStatus: 1, businessName: 1, businessDescription: 1, createdAt: 1 } }
+    ).sort({ createdAt: -1 }).toArray(),
+  ]);
+
+  const appUserIds = new Set(apps.map((a) => String(a.userId)));
+  const board = { pending: [], approved: [], rejected: [] };
+  const normalize = (s) => (['pending', 'approved', 'rejected'].includes(s) ? s : 'pending');
+
+  for (const a of apps) {
+    const status = normalize(a.status);
+    board[status].push({
+      kind: 'application',
+      id: String(a._id),
+      status,
+      businessName: a.businessName || '',
+      businessDescription: a.businessDescription || '',
+      createdAt: a.createdAt ?? null,
+      user: a.user
+        ? { name: a.user.name || 'User', email: a.user.email || '', profileImage: a.user.profileImage || '' }
+        : { name: 'User', email: '', profileImage: '' },
+    });
+  }
+
+  for (const u of directUsers) {
+    if (appUserIds.has(String(u._id))) continue; // already represented by its application
+    board[normalize(u.sellerStatus)].push({
+      kind: 'user',
+      id: String(u._id),
+      status: normalize(u.sellerStatus),
+      businessName: u.businessName || '',
+      businessDescription: u.businessDescription || '',
+      createdAt: u.createdAt ?? null,
+      user: { name: u.name || 'User', email: u.email || '', profileImage: u.profileImage || '' },
+    });
+  }
+
+  sendSuccess(res, { data: board });
+}));
+
 sellerApplicationsRouter.patch('/admin/:id/review', auth, requireRole('admin'), asyncHandler(async (req, res) => {
+  // Supports free movement between pending <-> approved <-> rejected (cancelled):
+  // pending:    approve / cancel
+  // approved:   move back to pending / cancel
+  // cancelled:  move back to pending / approve
   const { status } = req.body;
-  if (!['approved', 'rejected'].includes(status)) throw ApiError.badRequest('Status must be approved or rejected');
+  if (!['pending', 'approved', 'rejected'].includes(status)) {
+    throw ApiError.badRequest('Status must be pending, approved or rejected');
+  }
 
   const _id = toObjectId(req.params.id);
   const application = await SellerApplications.findOne({ _id });
   if (!application) throw ApiError.notFound('Application not found');
-  if (application.status !== 'pending') throw ApiError.conflict('Application already reviewed');
+  if (application.status === status) throw ApiError.conflict(`Application is already ${status}`);
 
   const now = new Date();
+
   if (status === 'approved') {
     await Users.updateOne(
       { _id: application.userId },
       { $set: { role: 'seller', sellerStatus: 'approved', updatedAt: now } }
     );
-  } else {
+  } else if (status === 'rejected') {
     // Fix 3: mark sellerStatus as "rejected" (not "none") so the UI can distinguish rejection from never-applied.
+    // Also demotes an approved seller so requireApprovedSeller blocks seller-only APIs.
     await Users.updateOne(
       { _id: application.userId },
       { $set: { sellerStatus: 'rejected', updatedAt: now } }
     );
+  } else {
+    // Back to pending: clear the previous review and put the user's seller status back to pending.
+    await Users.updateOne(
+      { _id: application.userId },
+      { $set: { sellerStatus: 'pending', updatedAt: now } }
+    );
+  }
+
+  const set = { status, updatedAt: now };
+  if (status === 'pending') {
+    set.reviewedBy = null;
+    set.reviewedAt = null;
+  } else {
+    set.reviewedBy = toObjectId(req.user.id);
+    set.reviewedAt = now;
   }
 
   const result = await SellerApplications.findOneAndUpdate(
     { _id },
-    { $set: { status, reviewedBy: toObjectId(req.user.id), reviewedAt: now } },
+    { $set: set },
     { returnDocument: 'after' }
   );
-  sendSuccess(res, { message: `Application ${status}`, data: result });
+  sendSuccess(res, {
+    message: status === 'pending' ? 'Application moved back to pending' : `Application ${status}`,
+    data: result,
+  });
 }));
 
 /* ======================== LISTINGS MODULE ======================== */
@@ -578,6 +748,18 @@ listingsRouter.get('/', asyncHandler(async (req, res) => {
 }));
 
 // Static routes MUST come before /:id, otherwise they are swallowed by /:id.
+listingsRouter.get('/featured', asyncHandler(async (req, res) => {
+  const limit = Math.min(20, parseInt(req.query.limit) || 8);
+  const items = await Listings.aggregate([
+    { $match: { status: 'approved', featured: true } },
+    { $sort: { createdAt: -1 } },
+    { $limit: limit },
+    { $lookup: { from: 'categories', localField: 'categoryId', foreignField: '_id', as: 'category' } },
+    { $unwind: { path: '$category', preserveNullAndEmptyArrays: true } },
+  ]).toArray();
+  sendSuccess(res, { data: items });
+}));
+
 listingsRouter.get('/seller/me', auth, requireApprovedSeller, asyncHandler(async (req, res) => {
   const items = await Listings.find({ sellerId: toObjectId(req.user.id) }).sort({ createdAt: -1 }).toArray();
   sendSuccess(res, { data: items });
@@ -591,6 +773,22 @@ listingsRouter.get('/admin/all', auth, requireRole('admin'), asyncHandler(async 
     { $lookup: { from: 'users', localField: 'sellerId', foreignField: '_id', as: 'seller' } },
     { $unwind: { path: '$seller', preserveNullAndEmptyArrays: true } },
     { $project: { 'seller.passwordHash': 0 } },
+  ]).toArray();
+  sendSuccess(res, { data: items });
+}));
+
+listingsRouter.get('/:id/similar', asyncHandler(async (req, res) => {
+  const _id = toObjectId(req.params.id);
+  const limit = Math.min(12, parseInt(req.query.limit) || 4);
+  const listing = await Listings.findOne({ _id }, { projection: { categoryId: 1 } });
+  if (!listing) throw ApiError.notFound('Listing not found');
+
+  const items = await Listings.aggregate([
+    { $match: { _id: { $ne: _id }, status: 'approved', categoryId: listing.categoryId } },
+    { $sort: { createdAt: -1 } },
+    { $limit: limit },
+    { $lookup: { from: 'categories', localField: 'categoryId', foreignField: '_id', as: 'category' } },
+    { $unwind: { path: '$category', preserveNullAndEmptyArrays: true } },
   ]).toArray();
   sendSuccess(res, { data: items });
 }));
@@ -1032,6 +1230,46 @@ const reviewSchema = z.object({
 
 const reviewsRouter = express.Router();
 
+reviewsRouter.get('/me', auth, asyncHandler(async (req, res) => {
+  const items = await Reviews.aggregate([
+    { $match: { reviewerId: toObjectId(req.user.id) } },
+    { $sort: { createdAt: -1 } },
+    { $lookup: { from: 'listings', localField: 'listingId', foreignField: '_id', as: 'listing' } },
+    { $unwind: { path: '$listing', preserveNullAndEmptyArrays: true } },
+    { $lookup: { from: 'users', localField: 'sellerId', foreignField: '_id', as: 'seller' } },
+    { $unwind: { path: '$seller', preserveNullAndEmptyArrays: true } },
+    { $project: { 'seller.passwordHash': 0 } },
+  ]).toArray();
+  sendSuccess(res, { data: items });
+}));
+
+reviewsRouter.get('/seller/:sellerId/summary', asyncHandler(async (req, res) => {
+  const sellerId = toObjectId(req.params.sellerId);
+  const stats = await Reviews.aggregate([
+    { $match: { sellerId } },
+    {
+      $group: {
+        _id: '$sellerId',
+        averageRating: { $avg: '$rating' },
+        reviewCount: { $sum: 1 },
+        ratings: { $push: '$rating' },
+      },
+    },
+  ]).toArray();
+  const row = stats[0];
+  const distribution = { 1: 0, 2: 0, 3: 0, 4: 0, 5: 0 };
+  for (const r of row?.ratings || []) {
+    if (distribution[r] !== undefined) distribution[r] += 1;
+  }
+  sendSuccess(res, {
+    data: {
+      averageRating: Number((row?.averageRating || 0).toFixed(1)),
+      reviewCount: row?.reviewCount || 0,
+      distribution,
+    },
+  });
+}));
+
 reviewsRouter.post('/', auth, asyncHandler(async (req, res) => {
   const input = reviewSchema.parse(req.body);
   const orderId = toObjectId(input.orderId);
@@ -1233,6 +1471,17 @@ function monthlyTrend(match, dateField = 'createdAt', amountField = null) {
 
 const analyticsRouter = express.Router();
 
+// Public homepage/about stats (no auth).
+analyticsRouter.get('/public', asyncHandler(async (req, res) => {
+  const [listings, sellers, members, categories] = await Promise.all([
+    Listings.countDocuments({ status: 'approved' }),
+    Users.countDocuments({ role: 'seller', sellerStatus: 'approved' }),
+    Users.countDocuments({ banned: false }),
+    Categories.countDocuments({ isActive: true }),
+  ]);
+  sendSuccess(res, { data: { listings, sellers, members, categories } });
+}));
+
 analyticsRouter.get('/seller/me', auth, requireApprovedSeller, asyncHandler(async (req, res) => {
   const sid = toObjectId(req.user.id);
   const [listingsByStatus, orderStats, monthly] = await Promise.all([
@@ -1263,7 +1512,25 @@ analyticsRouter.get('/user/me', auth, asyncHandler(async (req, res) => {
 }));
 
 analyticsRouter.get('/admin/overview', auth, requireRole('admin'), asyncHandler(async (req, res) => {
-  const [userCounts, totalListings, orderStats, categoryDistribution, monthlyOrders, sellerApplicationTrend, pendingSellerApplications, approvedSellerApplications] = await Promise.all([
+  const [
+    userCounts,
+    totalListings,
+    orderStats,
+    categoryDistribution,
+    monthlyOrders,
+    sellerApplicationTrend,
+    pendingSellerApplications,
+    approvedSellerApplications,
+    rejectedSellerApplications,
+    totalCategories,
+    totalApprovedSellers,
+    totalPendingSellers,
+    pendingListings,
+    approvedListings,
+    soldListings,
+    listingsByStatus,
+    monthlyListings,
+  ] = await Promise.all([
     Users.aggregate([{ $group: { _id: null, totalUsers: { $sum: 1 }, totalSellers: { $sum: { $cond: [{ $eq: ['$role', 'seller'] }, 1, 0] } } } }]).toArray(),
     Listings.countDocuments(),
     Orders.aggregate([{ $group: { _id: null, totalOrders: { $sum: 1 }, revenue: { $sum: { $cond: [{ $eq: ['$paymentStatus', 'paid'] }, '$amount', 0] } } } }]).toArray(),
@@ -1274,10 +1541,18 @@ analyticsRouter.get('/admin/overview', auth, requireRole('admin'), asyncHandler(
       { $project: { categoryName: '$category.name', count: 1, _id: 0 } },
     ]).toArray(),
     Orders.aggregate(monthlyTrend({}, 'createdAt', 'amount')).toArray(),
-    // Fix 5: seller application trend must come from SellerApplications, not Users.
     SellerApplications.aggregate(monthlyTrend({}, 'createdAt')).toArray(),
     SellerApplications.countDocuments({ status: 'pending' }),
     SellerApplications.countDocuments({ status: 'approved' }),
+    SellerApplications.countDocuments({ status: 'rejected' }),
+    Categories.countDocuments(),
+    Users.countDocuments({ role: 'seller', sellerStatus: 'approved' }),
+    Users.countDocuments({ role: 'seller', sellerStatus: 'pending' }),
+    Listings.countDocuments({ status: 'pending' }),
+    Listings.countDocuments({ status: 'approved' }),
+    Listings.countDocuments({ status: 'sold' }),
+    Listings.aggregate([{ $group: { _id: '$status', count: { $sum: 1 } } }]).toArray(),
+    Listings.aggregate(monthlyTrend({}, 'createdAt')).toArray(),
   ]);
   sendSuccess(res, {
     data: {
@@ -1286,21 +1561,87 @@ analyticsRouter.get('/admin/overview', auth, requireRole('admin'), asyncHandler(
       totalListings,
       totalOrders: orderStats[0]?.totalOrders ?? 0,
       revenue: orderStats[0]?.revenue ?? 0,
-      // Fix 5: expose seller application counts for the admin dashboard.
+      totalCategories,
+      totalApprovedSellers,
+      totalPendingSellers,
+      pendingListings,
+      approvedListings,
+      soldListings,
       pendingSellerApplications,
       approvedSellerApplications,
+      rejectedSellerApplications,
       categoryDistribution,
+      listingsByCategory: categoryDistribution,
+      listingsByStatus,
       monthlyOrderTrend: monthlyOrders,
+      ordersByMonth: monthlyOrders,
+      revenueByMonth: monthlyOrders,
+      monthlyListingTrend: monthlyListings,
       sellerApplicationTrend,
     },
   });
 }));
 
+/* ======================== HOME MODULE ======================== */
+
+const homeRouter = express.Router();
+homeRouter.get('/summary', asyncHandler(async (req, res) => {
+  const [featuredListings, popularCategories, stats] = await Promise.all([
+    Listings.aggregate([
+      { $match: { status: 'approved' } },
+      { $sort: { featured: -1, createdAt: -1 } },
+      { $limit: 8 },
+      { $lookup: { from: 'categories', localField: 'categoryId', foreignField: '_id', as: 'category' } },
+      { $unwind: { path: '$category', preserveNullAndEmptyArrays: true } },
+    ]).toArray(),
+    Categories.aggregate([
+      { $match: { isActive: true } },
+      {
+        $lookup: {
+          from: 'listings',
+          let: { catId: '$_id' },
+          pipeline: [
+            { $match: { $expr: { $and: [{ $eq: ['$categoryId', '$$catId'] }, { $eq: ['$status', 'approved'] }] } } },
+            { $count: 'count' },
+          ],
+          as: 'listingStats',
+        },
+      },
+      { $addFields: { listingCount: { $ifNull: [{ $arrayElemAt: ['$listingStats.count', 0] }, 0] } } },
+      { $project: { listingStats: 0 } },
+      { $sort: { listingCount: -1, name: 1 } },
+      { $limit: 8 },
+    ]).toArray(),
+    (async () => {
+      const [totalListings, totalSellers, totalOrders] = await Promise.all([
+        Listings.countDocuments({ status: 'approved' }),
+        Users.countDocuments({ role: 'seller', sellerStatus: 'approved' }),
+        Orders.countDocuments(),
+      ]);
+      return { totalListings, totalSellers, totalOrders };
+    })(),
+  ]);
+
+  sendSuccess(res, { data: { featuredListings, popularCategories, stats } });
+}));
+
 /* ======================== APP WIRING ======================== */
 
 app.use(helmet({ crossOriginResourcePolicy: { policy: 'cross-origin' } }));
+// Dev-friendly CORS: configured origins plus any localhost / loopback /
+// private-network port — Next dev may run on 3000, 3001, ... and a hardcoded
+// single origin made every client apiFetch fail with "Failed to fetch".
+const LOCAL_ORIGIN_RE =
+  /^https?:\/\/(localhost|127\.0\.0\.1|\[::1\]|192\.168\.\d{1,3}\.\d{1,3}|10\.\d{1,3}\.\d{1,3}\.\d{1,3}|172\.(1[6-9]|2\d|3[01])\.\d{1,3}\.\d{1,3})(:\d+)?$/;
 app.use(cors({
-  origin: [CLIENT_ORIGIN, ...EXTRA_ORIGINS],
+  origin: (origin, cb) => {
+    const allowed =
+      !origin ||
+      LOCAL_ORIGIN_RE.test(origin) ||
+      origin === CLIENT_ORIGIN ||
+      EXTRA_ORIGINS.includes(origin);
+    cb(null, allowed);
+  },
   credentials: true,
 }));
 app.use(express.json({ limit: '2mb' }));
@@ -1320,6 +1661,7 @@ app.use('/api/v1/payments', paymentsRouter);
 app.use('/api/v1/reviews', reviewsRouter);
 app.use('/api/v1/ai', aiRouter);
 app.use('/api/v1/analytics', analyticsRouter);
+app.use('/api/v1/home', homeRouter);
 
 app.use((req, res, next) => next(ApiError.notFound(`Route not found: ${req.method} ${req.originalUrl}`)));
 
